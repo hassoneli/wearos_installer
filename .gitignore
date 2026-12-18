@@ -1,0 +1,30 @@
+# Gradle files
+.gradle/
+build/
+/app/build
+.kotlin/
+
+# Local configuration
+local.properties
+
+# Logs & OS files
+*.log
+.DS_Store
+
+# Android Studio / IntelliJ
+captures/
+*.iml
+.idea/
+misc.xml
+deploymentTargetDropDown.xml
+render.experimental.xml
+
+# Build artifacts
+*.aab
+*.apk
+output-metadata.json
+
+# Keystores & signing secrets
+*.jks
+*.keystore
+keystore.properties
