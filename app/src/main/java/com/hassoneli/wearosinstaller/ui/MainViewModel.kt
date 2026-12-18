@@ -350,17 +350,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun disconnectWatch() {
         activeJob?.cancel()
+        activeJob = null
         autoConnectWaitJob?.cancel()
-        viewModelScope.launch {
-            adbClient.disconnect()
-            _uiState.update {
-                it.copy(
-                    connectedWatch = null,
-                    isConnecting = false,
-                    pairingStatusMessage = null,
-                    statusToast = "Disconnected from watch",
-                )
-            }
+        autoConnectWaitJob = null
+        adbClient.forceDisconnect()
+        _uiState.update {
+            it.copy(
+                connectedWatch = null,
+                isConnecting = false,
+                isPairing = false,
+                pairingStatusMessage = null,
+                connectionError = null,
+                installState = InstallUiState.Idle,
+                statusToast = "Disconnected from watch",
+            )
+        }
+    }
+
+    fun cancelActiveOperation() {
+        activeJob?.cancel()
+        activeJob = null
+        autoConnectWaitJob?.cancel()
+        autoConnectWaitJob = null
+        adbClient.forceDisconnect()
+        _uiState.update {
+            it.copy(
+                connectedWatch = if (adbClient.isConnected()) it.connectedWatch else null,
+                isConnecting = false,
+                isPairing = false,
+                pairingStatusMessage = null,
+                installState = InstallUiState.Idle,
+                statusToast = "Cancelled",
+            )
         }
     }
 
@@ -380,6 +401,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (target == null) {
                     _uiState.update {
                         it.copy(
+                            connectedWatch = null,
                             installState = InstallUiState.Failed(
                                 title = "No watch connected",
                                 detail = "Turn on Wireless debugging on your watch so it appears above, or enter its IP:Port manually.",
@@ -391,6 +413,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                 _uiState.update {
                     it.copy(
+                        connectedWatch = null,
                         isConnecting = true,
                         connectionError = null,
                         installState = InstallUiState.Working(
@@ -401,7 +424,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                 val connectResult = adbClient.connect(target.first, target.second)
                 if (connectResult.isFailure) {
-                    val friendly = AdbParsers.formatHumanError(connectResult.exceptionOrNull()!!, isPairing = false)
+                    val err = connectResult.exceptionOrNull()!!
+                    if (err is kotlinx.coroutines.CancellationException) throw err
+                    val friendly = AdbParsers.formatHumanError(err, isPairing = false)
                     _uiState.update {
                         it.copy(
                             isConnecting = false,
@@ -422,7 +447,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 watchPrefs.rememberConnected(
                     host = info.host,
                     port = info.port,
-                    displayName = info.displayName,
+                    displayName = if (info.model.isNotBlank()) info.displayName else "",
                     abi = info.abi,
                     androidVersion = info.androidVersion,
                 )
@@ -495,6 +520,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
             }.onFailure { err ->
+                if (err is kotlinx.coroutines.CancellationException) throw err
                 val friendly = AdbParsers.formatHumanError(err, isPairing = false)
                 _uiState.update {
                     it.copy(
@@ -539,7 +565,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     watchPrefs.rememberConnected(
                         host = info.host,
                         port = info.port,
-                        displayName = info.displayName,
+                        displayName = if (info.model.isNotBlank()) info.displayName else "",
                         abi = info.abi,
                         androidVersion = info.androidVersion,
                     )
@@ -554,6 +580,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
                 .onFailure { err ->
+                    if (err is kotlinx.coroutines.CancellationException) throw err
                     val friendly = AdbParsers.formatHumanError(err, isPairing = false)
                     _uiState.update {
                         it.copy(
@@ -610,6 +637,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         mdnsDiscovery.stop()
+        adbClient.forceDisconnect()
         super.onCleared()
     }
 }

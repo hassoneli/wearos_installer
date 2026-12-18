@@ -20,6 +20,7 @@ import android.sun.security.x509.X500Name
 import android.sun.security.x509.X509CertImpl
 import android.sun.security.x509.X509CertInfo
 import io.github.muntashirakon.adb.AbsAdbConnectionManager
+import io.github.muntashirakon.adb.AdbConnection
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -36,7 +37,7 @@ import java.util.Date
 import java.util.concurrent.TimeUnit
 
 /**
- * Persistent ADB keypair & TLS connection manager.
+ * Persistent ADB keypair & TLS pairing provider.
  *
  * Keeps a single RSA-2048 keypair + 25-year X.509 certificate in app-private storage so once a
  * Wear OS watch is paired, reconnecting across random wireless debugging ports never requires
@@ -49,10 +50,8 @@ class WearAdbConnectionManager private constructor(context: Context) : AbsAdbCon
     private val deviceDisplayName: String = "WearOSInstaller@${Build.MODEL.ifBlank { "Android" }}"
 
     init {
-        // Advertise Android 11+ (API 30+) protocol so TLS 1.3 and large payloads work smoothly
-        // with modern Wear OS 4/5 watches regardless of the host phone's Android version.
         api = maxOf(Build.VERSION.SDK_INT, Build.VERSION_CODES.R)
-        setTimeout(12, TimeUnit.SECONDS)
+        setTimeout(10, TimeUnit.SECONDS)
 
         val keyDir = File(context.applicationContext.filesDir, "adb_keys").apply { mkdirs() }
         val keyFile = File(keyDir, "adb_private.pk8")
@@ -74,6 +73,16 @@ class WearAdbConnectionManager private constructor(context: Context) : AbsAdbCon
     override fun getCertificate(): Certificate = certificate
 
     override fun getDeviceName(): String = deviceDisplayName
+
+    /**
+     * Builds an independent [AdbConnection] without holding [AbsAdbConnectionManager]'s internal
+     * monitor lock, allowing non-blocking force-close on disconnect or cancel.
+     */
+    fun createDirectConnection(host: String, port: Int): AdbConnection {
+        return AdbConnection.create(host, port, privateKey, certificate, api).apply {
+            setDeviceName(deviceDisplayName)
+        }
+    }
 
     private fun loadExistingKeyPair(keyFile: File, certFile: File): Pair<PrivateKey, Certificate>? {
         if (!keyFile.exists() || !certFile.exists()) return null
@@ -100,7 +109,6 @@ class WearAdbConnectionManager private constructor(context: Context) : AbsAdbCon
         val subject = "CN=WearOS Installer"
         val algorithmName = "SHA512withRSA"
         val now = System.currentTimeMillis()
-        // Backdate by 1 day to tolerate slight clock drift on watches; valid for 25 years.
         val notBefore = Date(now - TimeUnit.DAYS.toMillis(1))
         val notAfter = Date(now + TimeUnit.DAYS.toMillis(365L * 25L))
 

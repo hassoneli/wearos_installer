@@ -58,6 +58,7 @@ class MainActivity : ComponentActivity() {
                     onConnectManual = viewModel::connectManual,
                     onToggleManualSection = viewModel::toggleManualSection,
                     onInstall = viewModel::installSelectedApk,
+                    onCancelOperation = viewModel::cancelActiveOperation,
                     onLaunchApp = viewModel::launchInstalledApp,
                     onToastShown = viewModel::clearToast,
                 )

@@ -1,16 +1,27 @@
 package com.hassoneli.wearosinstaller.adb
 
 import android.content.Context
+import io.github.muntashirakon.adb.AdbConnection
+import io.github.muntashirakon.adb.AdbStream
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.net.SocketTimeoutException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicReference
 
 data class ConnectedWatchInfo(
     val host: String,
@@ -27,7 +38,7 @@ data class ConnectedWatchInfo(
             val cleanModel = model.trim()
             val cleanManu = manufacturer.trim()
             return when {
-                cleanModel.isEmpty() -> "$host:$port"
+                cleanModel.isEmpty() -> "Wear OS Watch"
                 cleanManu.isNotEmpty() && !cleanModel.startsWith(cleanManu, ignoreCase = true) ->
                     "$cleanManu $cleanModel"
                 else -> cleanModel
@@ -52,175 +63,351 @@ data class InstallProgress(
 }
 
 /**
- * High-level coroutine wrapper around [WearAdbConnectionManager] for pairing, connecting,
- * inspecting, and streaming APK installs to a Wear OS watch.
+ * Non-deadlocking ADB client for Wear OS watches.
+ *
+ * Key reliability guarantees:
+ * - Never blocks [forceDisconnect] behind a mutex or [io.github.muntashirakon.adb.AbsAdbConnectionManager]'s
+ *   internal monitor: closing the active socket immediately unblocks any hung I/O call.
+ * - Pre-flights TCP reachability with a 4s timeout before invoking [AdbConnection] (whose Socket
+ *   constructor has no connect timeout).
+ * - Enforces bounded timeouts on stream opening and shell queries so a lost wakeup in
+ *   [AdbConnection.open] can never freeze the UI.
+ * - Uses `shell:` for watch info/uninstall/launch and streams APK installs via
+ *   `exec:cmd package install -r -S <size>` with automatic fallback to `sync:` + `shell:pm install`.
  */
 class WatchAdbClient(context: Context) {
 
     private val appContext = context.applicationContext
-    private val mutex = Mutex()
+    private val activeConnection = AtomicReference<AdbConnection?>(null)
+    private val activeStream = AtomicReference<AdbStream?>(null)
+    private val ioExecutor = Executors.newCachedThreadPool()
 
     private fun manager(): WearAdbConnectionManager = WearAdbConnectionManager.getInstance(appContext)
 
+    /**
+     * Immediately severs any active stream & socket without waiting on any lock.
+     * Safe to call from any thread at any time (even while connect/install is blocked).
+     */
+    fun forceDisconnect() {
+        val stream = activeStream.getAndSet(null)
+        val conn = activeConnection.getAndSet(null)
+        ioExecutor.execute {
+            runCatching { stream?.close() }
+            runCatching { conn?.close() }
+        }
+    }
+
+    fun isConnected(): Boolean {
+        val conn = activeConnection.get() ?: return false
+        return runCatching { conn.isConnected && conn.isConnectionEstablished }.getOrDefault(false)
+    }
+
     suspend fun pair(host: String, port: Int, pairingCode: String): Result<Unit> =
         withContext(Dispatchers.IO) {
-            mutex.withLock {
-                runCatching {
-                    val cleanCode = AdbParsers.normalizePairingCode(pairingCode)
-                    require(cleanCode.length == 6) { "Pairing code must be 6 digits." }
-                    require(port in 1..65535) { "Invalid pairing port: $port" }
-                    val mgr = manager()
-                    val ok = mgr.pair(host.trim(), port, cleanCode)
-                    if (!ok) {
-                        throw IOException("Watch rejected pairing request.")
-                    }
+            runCatching {
+                val cleanHost = host.trim()
+                val cleanCode = AdbParsers.normalizePairingCode(pairingCode)
+                require(cleanCode.length == 6) { "Pairing code must be 6 digits." }
+                require(port in 1..65535) { "Invalid pairing port: $port" }
+
+                probeTcpReachable(cleanHost, port, CONNECT_PROBE_TIMEOUT_MS)
+
+                val ok = runWithTimeout(PAIR_TIMEOUT_MS, "Pairing timed out") {
+                    manager().pair(cleanHost, port, cleanCode)
+                }
+                if (!ok) {
+                    throw IOException("Watch rejected pairing request.")
                 }
             }
         }
 
     suspend fun connect(host: String, port: Int): Result<ConnectedWatchInfo> =
         withContext(Dispatchers.IO) {
-            mutex.withLock {
-                runCatching {
-                    val mgr = manager()
-                    // Always reset any prior socket cleanly before establishing a new connection
-                    runCatching { mgr.disconnect() }
-                    val ok = mgr.connect(host.trim(), port)
-                    if (!ok && !mgr.isConnected) {
-                        throw IOException("Could not establish ADB connection to $host:$port")
+            runCatching {
+                val cleanHost = host.trim()
+                require(cleanHost.isNotEmpty()) { "Host cannot be empty." }
+                require(port in 1..65535) { "Invalid port: $port" }
+
+                // Close any previous connection immediately
+                forceDisconnect()
+
+                // Fast TCP reachability probe so dead/rotated random ports fail in <= 4s instead of 2 min
+                probeTcpReachable(cleanHost, port, CONNECT_PROBE_TIMEOUT_MS)
+
+                val conn = manager().createDirectConnection(cleanHost, port)
+                activeConnection.set(conn)
+
+                val established = try {
+                    runWithTimeout(CONNECT_HANDSHAKE_TIMEOUT_MS, "ADB handshake timed out") {
+                        conn.connect(CONNECT_HANDSHAKE_TIMEOUT_MS, TimeUnit.MILLISECONDS, false)
                     }
-                    queryWatchInfoLocked(mgr, host.trim(), port)
+                } catch (t: Throwable) {
+                    if (activeConnection.compareAndSet(conn, null)) {
+                        runCatching { conn.close() }
+                    }
+                    throw t
                 }
+
+                if (!established || !conn.isConnectionEstablished) {
+                    if (activeConnection.compareAndSet(conn, null)) {
+                        runCatching { conn.close() }
+                    }
+                    throw SocketTimeoutException("Timed out waiting for watch to accept ADB connection.")
+                }
+
+                queryWatchInfo(conn, cleanHost, port)
             }
         }
-
-    suspend fun disconnect() = withContext(Dispatchers.IO) {
-        mutex.withLock {
-            runCatching { manager().disconnect() }
-        }
-    }
-
-    fun isConnected(): Boolean = runCatching { manager().isConnected }.getOrDefault(false)
 
     suspend fun installApk(
         apkStreamProvider: () -> InputStream,
         totalBytes: Long,
         onProgress: (InstallProgress) -> Unit,
     ): Result<InstallResult> = withContext(Dispatchers.IO) {
-        mutex.withLock {
-            runCatching {
-                val mgr = manager()
-                val connection = mgr.adbConnection
-                    ?: throw IOException("Not connected to a watch.")
-                if (!mgr.isConnected) {
-                    throw IOException("Watch connection dropped. Please reconnect.")
-                }
-                if (totalBytes <= 0L) {
-                    throw IOException("Selected APK appears to be empty.")
-                }
+        runCatching {
+            val conn = activeConnection.get()
+            if (conn == null || !conn.isConnected || !conn.isConnectionEstablished) {
+                throw IOException("Not connected to watch. Please reconnect.")
+            }
+            if (totalBytes <= 0L) {
+                throw IOException("Selected APK appears to be empty.")
+            }
 
-                // Clamp write chunk strictly to <= maxData so each AdbStream.write sends at most
-                // one WRTE packet and properly waits for OKAY before the next packet.
-                val maxData = runCatching { connection.maxData }.getOrDefault(4096)
-                val chunkSize = minOf(32 * 1024, maxOf(1024, maxData))
-                val buffer = ByteArray(chunkSize)
+            // Primary fast path: direct PackageInstaller streaming over exec: (zero temp disk needed)
+            val execAttempt = runCatching {
+                installViaExecStreaming(conn, apkStreamProvider, totalBytes, onProgress)
+            }
+            if (execAttempt.isSuccess) {
+                return@runCatching execAttempt.getOrThrow()
+            }
 
-                onProgress(InstallProgress(InstallProgress.Phase.UPLOADING, 0L, totalBytes, 0L))
+            val err = execAttempt.exceptionOrNull()
+            if (err is CancellationException) throw err
 
-                mgr.openStream("exec:cmd package install -r -S $totalBytes").use { stream ->
-                    var sent = 0L
-                    val startedAtMs = System.currentTimeMillis()
-                    var lastEmitMs = 0L
-
-                    apkStreamProvider().use { input ->
-                        while (true) {
-                            currentCoroutineContext().ensureActive()
-                            val read = input.read(buffer, 0, chunkSize)
-                            if (read <= 0) break
-                            stream.write(buffer, 0, read)
-                            stream.flush()
-                            sent += read
-
-                            val now = System.currentTimeMillis()
-                            if (now - lastEmitMs >= 120L || sent >= totalBytes) {
-                                val elapsedSec = maxOf(0.05, (now - startedAtMs) / 1000.0)
-                                val bps = (sent / elapsedSec).toLong()
-                                onProgress(
-                                    InstallProgress(
-                                        phase = InstallProgress.Phase.UPLOADING,
-                                        bytesSent = sent,
-                                        totalBytes = totalBytes,
-                                        bytesPerSecond = bps,
-                                    ),
-                                )
-                                lastEmitMs = now
-                            }
-                        }
-                    }
-
-                    onProgress(
-                        InstallProgress(
-                            phase = InstallProgress.Phase.INSTALLING,
-                            bytesSent = totalBytes,
-                            totalBytes = totalBytes,
-                        ),
-                    )
-
-                    val output = readAllFromStream(stream)
-                    AdbParsers.parseInstallOutput(output)
-                }
+            // If connection is still alive and exec: was rejected (some older/OEM watches),
+            // automatically fall back to ADB sync push + shell pm install.
+            if (conn.isConnected && conn.isConnectionEstablished) {
+                installViaSyncPush(conn, apkStreamProvider, totalBytes, onProgress)
+            } else {
+                throw err ?: IOException("Watch connection dropped during installation.")
             }
         }
     }
 
     suspend fun uninstallPackage(packageName: String): Result<String> = withContext(Dispatchers.IO) {
-        mutex.withLock {
-            runCatching {
-                val safePkg = packageName.trim()
-                require(safePkg.matches(Regex("[a-zA-Z0-9._]+"))) { "Invalid package name." }
-                runShellCommandLocked(manager(), "pm uninstall $safePkg")
-            }
+        runCatching {
+            val conn = activeConnection.get() ?: throw IOException("Not connected to watch.")
+            val safePkg = packageName.trim()
+            require(safePkg.matches(Regex("[a-zA-Z0-9._]+"))) { "Invalid package name." }
+            runShellCommand(conn, "pm uninstall $safePkg", SHELL_TIMEOUT_MS)
         }
     }
 
     suspend fun launchPackage(packageName: String): Result<String> = withContext(Dispatchers.IO) {
-        mutex.withLock {
-            runCatching {
-                val safePkg = packageName.trim()
-                require(safePkg.matches(Regex("[a-zA-Z0-9._]+"))) { "Invalid package name." }
-                runShellCommandLocked(
-                    manager(),
-                    "monkey -p $safePkg -c android.intent.category.LAUNCHER 1",
-                )
-            }
+        runCatching {
+            val conn = activeConnection.get() ?: throw IOException("Not connected to watch.")
+            val safePkg = packageName.trim()
+            require(safePkg.matches(Regex("[a-zA-Z0-9._]+"))) { "Invalid package name." }
+            runShellCommand(
+                conn,
+                "monkey -p $safePkg -c android.intent.category.LAUNCHER 1",
+                SHELL_TIMEOUT_MS,
+            )
         }
     }
 
-    suspend fun isPackageInstalled(packageName: String): Result<Boolean> = withContext(Dispatchers.IO) {
-        mutex.withLock {
-            runCatching {
-                val safePkg = packageName.trim()
-                if (!safePkg.matches(Regex("[a-zA-Z0-9._]+"))) return@runCatching false
-                val out = runShellCommandLocked(manager(), "pm path $safePkg")
-                out.contains("package:", ignoreCase = true)
+    private suspend fun installViaExecStreaming(
+        conn: AdbConnection,
+        apkStreamProvider: () -> InputStream,
+        totalBytes: Long,
+        onProgress: (InstallProgress) -> Unit,
+    ): InstallResult {
+        val maxData = runCatching { conn.maxData }.getOrDefault(4096)
+        val chunkSize = minOf(32 * 1024, maxOf(1024, maxData))
+        val buffer = ByteArray(chunkSize)
+
+        onProgress(InstallProgress(InstallProgress.Phase.UPLOADING, 0L, totalBytes, 0L))
+
+        val stream = openStreamWithTimeout(
+            conn,
+            "exec:cmd package install -r -S $totalBytes",
+            STREAM_OPEN_TIMEOUT_MS,
+        )
+        activeStream.set(stream)
+        try {
+            var sent = 0L
+            val startedAtMs = System.currentTimeMillis()
+            var lastEmitMs = 0L
+
+            apkStreamProvider().use { input ->
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val read = input.read(buffer, 0, chunkSize)
+                    if (read <= 0) break
+                    stream.write(buffer, 0, read)
+                    stream.flush()
+                    sent += read
+
+                    val now = System.currentTimeMillis()
+                    if (now - lastEmitMs >= 120L || sent >= totalBytes) {
+                        val elapsedSec = maxOf(0.05, (now - startedAtMs) / 1000.0)
+                        val bps = (sent / elapsedSec).toLong()
+                        onProgress(
+                            InstallProgress(
+                                phase = InstallProgress.Phase.UPLOADING,
+                                bytesSent = sent,
+                                totalBytes = totalBytes,
+                                bytesPerSecond = bps,
+                            ),
+                        )
+                        lastEmitMs = now
+                    }
+                }
             }
+
+            onProgress(
+                InstallProgress(
+                    phase = InstallProgress.Phase.INSTALLING,
+                    bytesSent = totalBytes,
+                    totalBytes = totalBytes,
+                ),
+            )
+
+            val output = runWithTimeout(INSTALL_FINISH_TIMEOUT_MS, "Timed out waiting for watch installer") {
+                readAllFromStream(stream)
+            }
+            return AdbParsers.parseInstallOutput(output)
+        } finally {
+            activeStream.compareAndSet(stream, null)
+            runCatching { stream.close() }
         }
     }
 
-    private fun queryWatchInfoLocked(
-        mgr: WearAdbConnectionManager,
+    private suspend fun installViaSyncPush(
+        conn: AdbConnection,
+        apkStreamProvider: () -> InputStream,
+        totalBytes: Long,
+        onProgress: (InstallProgress) -> Unit,
+    ): InstallResult {
+        val remotePath = "/data/local/tmp/wearos_installer.apk"
+        val maxData = runCatching { conn.maxData }.getOrDefault(4096)
+        // Each SYNC DATA chunk includes an 8-byte header ("DATA" + uint32 length)
+        val payloadChunkSize = minOf(32 * 1024, maxOf(1024, maxData - 8))
+        val buffer = ByteArray(payloadChunkSize)
+
+        onProgress(InstallProgress(InstallProgress.Phase.UPLOADING, 0L, totalBytes, 0L))
+
+        val syncStream = openStreamWithTimeout(conn, "sync:", STREAM_OPEN_TIMEOUT_MS)
+        activeStream.set(syncStream)
+        try {
+            // SEND header: "SEND" + le32(len) + "<path>,0644"
+            val pathSpec = "$remotePath,33188".toByteArray(StandardCharsets.UTF_8)
+            val sendHeader = ByteBuffer.allocate(8 + pathSpec.size).order(ByteOrder.LITTLE_ENDIAN)
+                .put("SEND".toByteArray(StandardCharsets.US_ASCII))
+                .putInt(pathSpec.size)
+                .put(pathSpec)
+                .array()
+            syncStream.write(sendHeader, 0, sendHeader.size)
+            syncStream.flush()
+
+            var sent = 0L
+            val startedAtMs = System.currentTimeMillis()
+            var lastEmitMs = 0L
+
+            apkStreamProvider().use { input ->
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val read = input.read(buffer, 0, payloadChunkSize)
+                    if (read <= 0) break
+
+                    val packet = ByteBuffer.allocate(8 + read).order(ByteOrder.LITTLE_ENDIAN)
+                        .put("DATA".toByteArray(StandardCharsets.US_ASCII))
+                        .putInt(read)
+                        .put(buffer, 0, read)
+                        .array()
+                    syncStream.write(packet, 0, packet.size)
+                    syncStream.flush()
+                    sent += read
+
+                    val now = System.currentTimeMillis()
+                    if (now - lastEmitMs >= 120L || sent >= totalBytes) {
+                        val elapsedSec = maxOf(0.05, (now - startedAtMs) / 1000.0)
+                        val bps = (sent / elapsedSec).toLong()
+                        onProgress(
+                            InstallProgress(
+                                phase = InstallProgress.Phase.UPLOADING,
+                                bytesSent = sent,
+                                totalBytes = totalBytes,
+                                bytesPerSecond = bps,
+                            ),
+                        )
+                        lastEmitMs = now
+                    }
+                }
+            }
+
+            // DONE header: "DONE" + le32(mtime seconds)
+            val mtime = (System.currentTimeMillis() / 1000L).toInt()
+            val donePacket = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+                .put("DONE".toByteArray(StandardCharsets.US_ASCII))
+                .putInt(mtime)
+                .array()
+            syncStream.write(donePacket, 0, donePacket.size)
+            syncStream.flush()
+
+            // Read 8-byte sync reply ("OKAY" or "FAIL" + le32 msgLen)
+            val reply = ByteArray(8)
+            val input = syncStream.openInputStream()
+            var offset = 0
+            while (offset < 8) {
+                val r = input.read(reply, offset, 8 - offset)
+                if (r <= 0) throw IOException("Watch closed sync stream unexpectedly.")
+                offset += r
+            }
+            val status = String(reply, 0, 4, StandardCharsets.US_ASCII)
+            if (status != "OKAY") {
+                val msgLen = ByteBuffer.wrap(reply, 4, 4).order(ByteOrder.LITTLE_ENDIAN).int
+                    .coerceIn(0, 1024)
+                val errBytes = ByteArray(msgLen)
+                if (msgLen > 0) input.read(errBytes)
+                throw IOException("Watch refused APK upload: ${String(errBytes, StandardCharsets.UTF_8)}")
+            }
+        } finally {
+            activeStream.compareAndSet(syncStream, null)
+            runCatching { syncStream.close() }
+        }
+
+        onProgress(
+            InstallProgress(
+                phase = InstallProgress.Phase.INSTALLING,
+                bytesSent = totalBytes,
+                totalBytes = totalBytes,
+            ),
+        )
+
+        val output = runShellCommand(
+            conn,
+            "pm install -r $remotePath; rm -f $remotePath",
+            INSTALL_FINISH_TIMEOUT_MS,
+        )
+        return AdbParsers.parseInstallOutput(output)
+    }
+
+    private fun queryWatchInfo(
+        conn: AdbConnection,
         host: String,
         port: Int,
     ): ConnectedWatchInfo {
         val out = runCatching {
-            runShellCommandLocked(
-                mgr,
+            runShellCommand(
+                conn,
                 "getprop ro.product.model; echo '---'; " +
                     "getprop ro.product.manufacturer; echo '---'; " +
                     "getprop ro.build.version.release; echo '---'; " +
                     "getprop ro.build.version.sdk; echo '---'; " +
                     "getprop ro.product.cpu.abi; echo '---'; " +
                     "getprop ro.build.characteristics",
+                SHELL_TIMEOUT_MS,
             )
         }.getOrDefault("")
 
@@ -237,13 +424,48 @@ class WatchAdbClient(context: Context) {
         )
     }
 
-    private fun runShellCommandLocked(mgr: WearAdbConnectionManager, command: String): String {
-        mgr.openStream("exec:$command").use { stream ->
-            return readAllFromStream(stream)
+    private fun runShellCommand(conn: AdbConnection, command: String, timeoutMs: Long): String {
+        val stream = openStreamWithTimeout(conn, "shell:$command", STREAM_OPEN_TIMEOUT_MS)
+        activeStream.set(stream)
+        return try {
+            runWithTimeout(timeoutMs, "Watch command timed out") {
+                readAllFromStream(stream)
+            }
+        } finally {
+            activeStream.compareAndSet(stream, null)
+            runCatching { stream.close() }
         }
     }
 
-    private fun readAllFromStream(stream: io.github.muntashirakon.adb.AdbStream): String {
+    private fun openStreamWithTimeout(
+        conn: AdbConnection,
+        destination: String,
+        timeoutMs: Long,
+    ): AdbStream {
+        return runWithTimeout(timeoutMs, "Timed out opening ADB stream to watch") {
+            conn.open(destination)
+        }
+    }
+
+    private fun probeTcpReachable(host: String, port: Int, timeoutMs: Int) {
+        Socket().use { socket ->
+            socket.connect(InetSocketAddress(host, port), timeoutMs)
+        }
+    }
+
+    private fun <T> runWithTimeout(timeoutMs: Long, timeoutMessage: String, block: () -> T): T {
+        val future = ioExecutor.submit(Callable { block() })
+        return try {
+            future.get(timeoutMs, TimeUnit.MILLISECONDS)
+        } catch (_: TimeoutException) {
+            future.cancel(true)
+            throw SocketTimeoutException(timeoutMessage)
+        } catch (e: java.util.concurrent.ExecutionException) {
+            throw e.cause ?: e
+        }
+    }
+
+    private fun readAllFromStream(stream: AdbStream): String {
         val baos = ByteArrayOutputStream()
         val buf = ByteArray(4096)
         stream.openInputStream().use { input ->
@@ -254,5 +476,14 @@ class WatchAdbClient(context: Context) {
             }
         }
         return baos.toString(StandardCharsets.UTF_8.name()).trim()
+    }
+
+    companion object {
+        private const val CONNECT_PROBE_TIMEOUT_MS = 4_000
+        private const val CONNECT_HANDSHAKE_TIMEOUT_MS = 10_000L
+        private const val PAIR_TIMEOUT_MS = 12_000L
+        private const val STREAM_OPEN_TIMEOUT_MS = 8_000L
+        private const val SHELL_TIMEOUT_MS = 8_000L
+        private const val INSTALL_FINISH_TIMEOUT_MS = 120_000L
     }
 }

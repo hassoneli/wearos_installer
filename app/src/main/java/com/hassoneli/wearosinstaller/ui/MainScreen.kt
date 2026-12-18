@@ -104,6 +104,7 @@ fun MainScreen(
     onConnectManual: () -> Unit,
     onToggleManualSection: (Boolean?) -> Unit,
     onInstall: (Boolean) -> Unit,
+    onCancelOperation: () -> Unit,
     onLaunchApp: (String) -> Unit,
     onToastShown: () -> Unit,
 ) {
@@ -187,6 +188,7 @@ fun MainScreen(
             InstallActionCard(
                 state = state,
                 onInstall = onInstall,
+                onCancelOperation = onCancelOperation,
                 onLaunchApp = onLaunchApp,
                 onOpenPairing = { onToggleManualSection(true) },
             )
@@ -604,8 +606,15 @@ private fun WatchConnectionCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                TextButton(onClick = { onToggleManualSection(null) }) {
-                    Text("Manual Pair / IP:Port")
+                TextButton(
+                    onClick = { onToggleManualSection(null) },
+                    modifier = Modifier.weight(1f, fill = false),
+                ) {
+                    Text(
+                        text = "Manual Pair / IP:Port",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                     Spacer(Modifier.width(4.dp))
                     Icon(
                         imageVector = if (state.showManualSection) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
@@ -615,7 +624,11 @@ private fun WatchConnectionCard(
                 TextButton(onClick = onRescan) {
                     Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("Rescan")
+                    Text(
+                        text = "Rescan",
+                        maxLines = 1,
+                        softWrap = false,
+                    )
                 }
             }
 
@@ -864,8 +877,9 @@ private fun DiscoveredWatchRow(
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                val title = remembered?.displayName?.takeIf { it != watch.host }
-                    ?: watch.serviceLabel
+                val rememberedName = remembered?.displayName
+                    ?.takeIf { it.isNotBlank() && it != watch.host && !it.startsWith("${watch.host}:") }
+                val title = rememberedName ?: watch.serviceLabel
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         text = title,
@@ -921,6 +935,7 @@ private fun DiscoveredWatchRow(
 private fun InstallActionCard(
     state: MainUiState,
     onInstall: (Boolean) -> Unit,
+    onCancelOperation: () -> Unit,
     onLaunchApp: (String) -> Unit,
     onOpenPairing: () -> Unit,
 ) {
@@ -977,7 +992,7 @@ private fun InstallActionCard(
 
                 is InstallUiState.Working -> {
                     val p = status.progress
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         when (p.phase) {
                             InstallProgress.Phase.CONNECTING -> {
                                 Text("Connecting to watch…", style = MaterialTheme.typography.bodyMedium)
@@ -1009,6 +1024,14 @@ private fun InstallActionCard(
                                 )
                                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                             }
+                        }
+                        OutlinedButton(
+                            onClick = onCancelOperation,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Icon(Icons.Filled.Close, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Cancel")
                         }
                     }
                 }
