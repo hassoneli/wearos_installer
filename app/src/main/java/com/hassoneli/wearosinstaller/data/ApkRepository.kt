@@ -208,10 +208,15 @@ class ApkRepository(context: Context) {
 
     /**
      * Opens the APK stream and exact byte size for installation.
-     * Prefers the live content URI (so an updated file at the same URI is picked up),
-     * falling back to the local cached copy if the external URI is temporarily unavailable.
+     * Prefers the verified app-private cached copy when present so [File.length] is guaranteed to
+     * match the exact number of bytes streamed to `cmd package install -S <size>`.
      */
     fun openApkForInstall(entry: ApkEntry): Pair<() -> InputStream, Long> {
+        val cached = entry.localCachePath?.let { File(it) }
+        if (cached != null && cached.exists() && cached.length() > 0L) {
+            return Pair({ FileInputStream(cached) }, cached.length())
+        }
+
         val uri = Uri.parse(entry.sourceUri)
         if (uri.scheme == "content") {
             val liveSize = queryUriNameAndSize(uri).second
@@ -229,11 +234,6 @@ class ApkRepository(context: Context) {
                     liveSize,
                 )
             }
-        }
-
-        val cached = entry.localCachePath?.let { File(it) }
-        if (cached != null && cached.exists() && cached.length() > 0L) {
-            return Pair({ FileInputStream(cached) }, cached.length())
         }
 
         throw IOException("The selected APK is no longer accessible. Please select it again.")

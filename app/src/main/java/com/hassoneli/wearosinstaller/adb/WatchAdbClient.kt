@@ -56,6 +56,7 @@ data class InstallProgress(
         CONNECTING,
         UPLOADING,
         INSTALLING,
+        VERIFYING_AFTER_DROP,
     }
 
     val fraction: Float
@@ -216,6 +217,46 @@ class WatchAdbClient(context: Context) {
         }
     }
 
+    /**
+     * Checks whether [packageName] is installed on the watch and optionally matches [expectedVersionCode].
+     * Used to confirm installation if the watch sleeps Wi-Fi right as verification finishes.
+     */
+    suspend fun verifyPackageInstalled(
+        packageName: String,
+        expectedVersionCode: Long?,
+    ): Result<Boolean> = withContext(Dispatchers.IO) {
+        runCatching {
+            val conn = activeConnection.get() ?: throw IOException("Not connected to watch.")
+            val safePkg = packageName.trim()
+            require(safePkg.matches(Regex("[a-zA-Z0-9._]+"))) { "Invalid package name." }
+            val pathOut = runShellCommand(conn, "pm path $safePkg", SHELL_TIMEOUT_MS)
+            if (!pathOut.contains("package:", ignoreCase = true)) {
+                return@runCatching false
+            }
+            if (expectedVersionCode == null) return@runCatching true
+            val dumpOut = runShellCommand(
+                conn,
+                "dumpsys package $safePkg | grep -m1 versionCode=",
+                SHELL_TIMEOUT_MS,
+            )
+            val parsedCode = Regex("versionCode=(\\d+)").find(dumpOut)?.groupValues?.getOrNull(1)?.toLongOrNull()
+            parsedCode == null || parsedCode == expectedVersionCode
+        }
+    }
+
+    private fun wakeWatchScreenBestEffort(conn: AdbConnection) {
+        runCatching {
+            // KEYCODE_WAKEUP (224) keeps the watch screen & Wi-Fi radio awake during APK verification
+            // without touching activeStream (which may hold the ongoing install stream).
+            val wakeStream = openStreamWithTimeout(conn, "shell:input keyevent 224", 2_500L)
+            try {
+                runWithTimeout(2_500L, "Wake timeout") { readAllFromStream(wakeStream) }
+            } finally {
+                runCatching { wakeStream.close() }
+            }
+        }
+    }
+
     private suspend fun installViaExecStreaming(
         conn: AdbConnection,
         apkStreamProvider: () -> InputStream,
@@ -226,6 +267,7 @@ class WatchAdbClient(context: Context) {
         val chunkSize = minOf(32 * 1024, maxOf(1024, maxData))
         val buffer = ByteArray(chunkSize)
 
+        wakeWatchScreenBestEffort(conn)
         onProgress(InstallProgress(InstallProgress.Phase.UPLOADING, 0L, totalBytes, 0L))
 
         val stream = openStreamWithTimeout(
@@ -265,6 +307,10 @@ class WatchAdbClient(context: Context) {
                 }
             }
 
+            if (sent != totalBytes) {
+                throw IOException("APK size mismatch while uploading ($sent of $totalBytes bytes sent).")
+            }
+
             onProgress(
                 InstallProgress(
                     phase = InstallProgress.Phase.INSTALLING,
@@ -272,6 +318,8 @@ class WatchAdbClient(context: Context) {
                     totalBytes = totalBytes,
                 ),
             )
+            // Poke screen awake right as PackageInstaller begins dexopt/verification on the watch
+            wakeWatchScreenBestEffort(conn)
 
             val output = runWithTimeout(INSTALL_FINISH_TIMEOUT_MS, "Timed out waiting for watch installer") {
                 readAllFromStream(stream)

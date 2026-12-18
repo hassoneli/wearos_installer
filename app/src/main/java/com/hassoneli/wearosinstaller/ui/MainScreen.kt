@@ -67,10 +67,12 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
@@ -1018,8 +1020,32 @@ private fun InstallActionCard(
                             }
 
                             InstallProgress.Phase.INSTALLING -> {
+                                var elapsedSec by remember { mutableIntStateOf(0) }
+                                LaunchedEffect(Unit) {
+                                    while (true) {
+                                        delay(1_000L)
+                                        elapsedSec++
+                                    }
+                                }
                                 Text(
-                                    text = "Verifying and installing on watch…",
+                                    text = if (elapsedSec > 0) {
+                                        "Verifying and installing on watch… (${elapsedSec}s)"
+                                    } else {
+                                        "Verifying and installing on watch…"
+                                    },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                )
+                                Text(
+                                    text = "Keep your watch awake — large APKs can take 30–60s on a watch CPU.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                            }
+
+                            InstallProgress.Phase.VERIFYING_AFTER_DROP -> {
+                                Text(
+                                    text = "Watch Wi-Fi paused during verify — reconnecting to confirm install…",
                                     style = MaterialTheme.typography.bodyMedium,
                                 )
                                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())

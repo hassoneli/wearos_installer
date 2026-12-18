@@ -488,10 +488,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             val (streamProvider, totalBytes) = streamAndSize.getOrThrow()
+            val targetHost = _uiState.value.connectedWatch?.host
+            val targetPort = _uiState.value.connectedWatch?.port
+            var reachedInstallingPhase = false
+
             adbClient.installApk(
                 apkStreamProvider = streamProvider,
                 totalBytes = totalBytes,
             ) { progress ->
+                if (progress.phase == InstallProgress.Phase.INSTALLING) {
+                    reachedInstallingPhase = true
+                }
                 _uiState.update { it.copy(installState = InstallUiState.Working(progress)) }
             }.onSuccess { result ->
                 when (result) {
@@ -521,6 +528,53 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }.onFailure { err ->
                 if (err is kotlinx.coroutines.CancellationException) throw err
+
+                // If 100% of the APK was already sent and the watch only dropped Wi-Fi while
+                // verifying/dexopting, try briefly reconnecting to confirm whether install succeeded.
+                if (reachedInstallingPhase && !apk.packageName.isNullOrBlank() && targetHost != null) {
+                    _uiState.update {
+                        it.copy(
+                            connectedWatch = null,
+                            installState = InstallUiState.Working(
+                                InstallProgress(
+                                    phase = InstallProgress.Phase.VERIFYING_AFTER_DROP,
+                                    bytesSent = totalBytes,
+                                    totalBytes = totalBytes,
+                                ),
+                            ),
+                        )
+                    }
+                    val confirmed = tryConfirmInstallAfterDrop(
+                        host = targetHost,
+                        lastPort = targetPort,
+                        packageName = apk.packageName,
+                        expectedVersionCode = apk.versionCode,
+                    )
+                    if (confirmed) {
+                        _uiState.update {
+                            it.copy(
+                                installState = InstallUiState.Succeeded(
+                                    apkTitle = apk.title,
+                                    packageName = apk.packageName,
+                                ),
+                                statusToast = "Watch Wi-Fi briefly dropped, but install succeeded!",
+                            )
+                        }
+                        return@launch
+                    } else {
+                        _uiState.update {
+                            it.copy(
+                                connectedWatch = null,
+                                installState = InstallUiState.Failed(
+                                    title = "Watch disconnected during verification",
+                                    detail = "100% of ${apk.title} finished uploading before the watch's Wi-Fi slept. Check your watch app drawer — it likely finished installing.",
+                                ),
+                            )
+                        }
+                        return@launch
+                    }
+                }
+
                 val friendly = AdbParsers.formatHumanError(err, isPairing = false)
                 _uiState.update {
                     it.copy(
@@ -633,6 +687,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         autoConnectedOnceHosts.add(match.host)
         connectToHostPort(match.host, match.connectPort!!)
+    }
+
+    private suspend fun tryConfirmInstallAfterDrop(
+        host: String,
+        lastPort: Int?,
+        packageName: String,
+        expectedVersionCode: Long?,
+    ): Boolean {
+        repeat(3) { attempt ->
+            delay(if (attempt == 0) 2_000L else 3_000L)
+            val livePort = _uiState.value.discoveredWatches
+                .firstOrNull { it.host == host && it.connectPort != null }
+                ?.connectPort
+                ?: lastPort
+                ?: return@repeat
+
+            val reconnected = adbClient.connect(host, livePort)
+            if (reconnected.isSuccess) {
+                val info = reconnected.getOrThrow()
+                _uiState.update {
+                    it.copy(
+                        connectedWatch = info,
+                        manualConnectInput = "${info.host}:${info.port}",
+                    )
+                }
+                val verified = adbClient.verifyPackageInstalled(packageName, expectedVersionCode)
+                if (verified.getOrDefault(false)) {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     override fun onCleared() {
