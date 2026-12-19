@@ -514,15 +514,46 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
 
                     is InstallResult.Failure -> {
-                        _uiState.update {
-                            it.copy(
-                                installState = InstallUiState.Failed(
-                                    title = result.errorCode ?: "Install failed",
-                                    detail = result.userMessage,
-                                    canFixByUninstalling = result.canFixByUninstalling &&
-                                        !apk.packageName.isNullOrBlank(),
-                                ),
-                            )
+                        // If the watch closed without returning an explicit INSTALL_FAILED_* code,
+                        // check whether the package/version actually installed before reporting failure.
+                        val confirmedOnWatch = if (result.errorCode == null && !apk.packageName.isNullOrBlank()) {
+                            if (adbClient.isConnected()) {
+                                adbClient.verifyPackageInstalled(apk.packageName, apk.versionCode)
+                                    .getOrDefault(false)
+                            } else if (targetHost != null) {
+                                tryConfirmInstallAfterDrop(
+                                    host = targetHost,
+                                    lastPort = targetPort,
+                                    packageName = apk.packageName,
+                                    expectedVersionCode = apk.versionCode,
+                                )
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+
+                        if (confirmedOnWatch) {
+                            _uiState.update {
+                                it.copy(
+                                    installState = InstallUiState.Succeeded(
+                                        apkTitle = apk.title,
+                                        packageName = apk.packageName,
+                                    ),
+                                )
+                            }
+                        } else {
+                            _uiState.update {
+                                it.copy(
+                                    installState = InstallUiState.Failed(
+                                        title = result.errorCode ?: "Install failed",
+                                        detail = result.userMessage,
+                                        canFixByUninstalling = result.canFixByUninstalling &&
+                                            !apk.packageName.isNullOrBlank(),
+                                    ),
+                                )
+                            }
                         }
                     }
                 }
@@ -695,7 +726,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         packageName: String,
         expectedVersionCode: Long?,
     ): Boolean {
-        repeat(3) { attempt ->
+        repeat(6) { attempt ->
             delay(if (attempt == 0) 2_000L else 3_000L)
             val livePort = _uiState.value.discoveredWatches
                 .firstOrNull { it.host == host && it.connectPort != null }
@@ -703,15 +734,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 ?: lastPort
                 ?: return@repeat
 
-            val reconnected = adbClient.connect(host, livePort)
-            if (reconnected.isSuccess) {
-                val info = reconnected.getOrThrow()
-                _uiState.update {
-                    it.copy(
-                        connectedWatch = info,
-                        manualConnectInput = "${info.host}:${info.port}",
-                    )
+            val reconnected = if (adbClient.isConnected()) {
+                Result.success(_uiState.value.connectedWatch)
+            } else {
+                adbClient.connect(host, livePort).map { info ->
+                    _uiState.update {
+                        it.copy(
+                            connectedWatch = info,
+                            manualConnectInput = "${info.host}:${info.port}",
+                        )
+                    }
+                    info
                 }
+            }
+            if (reconnected.isSuccess) {
                 val verified = adbClient.verifyPackageInstalled(packageName, expectedVersionCode)
                 if (verified.getOrDefault(false)) {
                     return true

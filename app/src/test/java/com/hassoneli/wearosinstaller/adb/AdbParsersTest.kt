@@ -38,6 +38,7 @@ class AdbParsersTest {
     @Test
     fun parseInstallOutput_recognizesSuccessAndActionableFailures() {
         assertEquals(InstallResult.Success, AdbParsers.parseInstallOutput("Success\n"))
+        assertEquals(InstallResult.Success, AdbParsers.parseInstallOutput("Performing Streamed Install\r\nSuccess\r\n"))
 
         val sigMismatch = AdbParsers.parseInstallOutput(
             "Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE: Existing package signatures do not match]",
@@ -51,6 +52,25 @@ class AdbParsersTest {
         assertEquals("INSTALL_FAILED_NO_MATCHING_ABIS", abiErr.errorCode)
         assertFalse(abiErr.canFixByUninstalling)
         assertTrue(abiErr.userMessage.contains("CPU architecture"))
+    }
+
+    @Test
+    fun parseInstalledVersionCode_handlesPmListAndDumpsysFormats() {
+        assertEquals(
+            108L,
+            AdbParsers.parseInstalledVersionCode(
+                "package:com.netcompss.walight versionCode:108\n",
+                "com.netcompss.walight",
+            ),
+        )
+        assertEquals(
+            108L,
+            AdbParsers.parseInstalledVersionCode(
+                "    versionCode=108 minSdk=30 targetSdk=36\n",
+                "com.netcompss.walight",
+            ),
+        )
+        assertNull(AdbParsers.parseInstalledVersionCode("package:other.app versionCode:5", "com.netcompss.walight"))
     }
 
     @Test

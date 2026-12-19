@@ -13,7 +13,7 @@ A fast, reliable, ad-free Android companion app for sideloading APKs onto **mode
 
 Get the latest signed Android phone APK from **[Releases](https://github.com/hassoneli/wearos_installer/releases/latest)**:
 
-- **`wearos-installer-1.0.2.apk`** — install on your **Android phone** (Android 8.0+), then use it to push watch APKs to your Wear OS watch.
+- **`wearos-installer-1.0.3.apk`** — install on your **Android phone** (Android 8.0+), then use it to push watch APKs to your Wear OS watch.
 
 ## How to Use
 

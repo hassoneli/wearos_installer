@@ -218,8 +218,9 @@ class WatchAdbClient(context: Context) {
     }
 
     /**
-     * Checks whether [packageName] is installed on the watch and optionally matches [expectedVersionCode].
-     * Used to confirm installation if the watch sleeps Wi-Fi right as verification finishes.
+     * Checks whether [packageName] is installed on the watch and matches [expectedVersionCode].
+     * Uses the fast 1-line `pm list packages --show-versioncode` command first, with `pm path`
+     * + `dumpsys` fallback for older Wear OS builds.
      */
     suspend fun verifyPackageInstalled(
         packageName: String,
@@ -229,17 +230,29 @@ class WatchAdbClient(context: Context) {
             val conn = activeConnection.get() ?: throw IOException("Not connected to watch.")
             val safePkg = packageName.trim()
             require(safePkg.matches(Regex("[a-zA-Z0-9._]+"))) { "Invalid package name." }
+
+            val listOut = runCatching {
+                runShellCommand(conn, "pm list packages --show-versioncode $safePkg", SHELL_TIMEOUT_MS)
+            }.getOrDefault("")
+
+            val parsedFromList = AdbParsers.parseInstalledVersionCode(listOut, safePkg)
+            if (parsedFromList != null) {
+                return@runCatching expectedVersionCode == null || parsedFromList == expectedVersionCode
+            }
+
             val pathOut = runShellCommand(conn, "pm path $safePkg", SHELL_TIMEOUT_MS)
             if (!pathOut.contains("package:", ignoreCase = true)) {
                 return@runCatching false
             }
             if (expectedVersionCode == null) return@runCatching true
-            val dumpOut = runShellCommand(
-                conn,
-                "dumpsys package $safePkg | grep -m1 versionCode=",
-                SHELL_TIMEOUT_MS,
-            )
-            val parsedCode = Regex("versionCode=(\\d+)").find(dumpOut)?.groupValues?.getOrNull(1)?.toLongOrNull()
+            val dumpOut = runCatching {
+                runShellCommand(
+                    conn,
+                    "dumpsys package $safePkg | grep versionCode=",
+                    SHELL_TIMEOUT_MS,
+                )
+            }.getOrDefault("")
+            val parsedCode = AdbParsers.parseInstalledVersionCode(dumpOut, safePkg)
             parsedCode == null || parsedCode == expectedVersionCode
         }
     }
@@ -318,11 +331,9 @@ class WatchAdbClient(context: Context) {
                     totalBytes = totalBytes,
                 ),
             )
-            // Poke screen awake right as PackageInstaller begins dexopt/verification on the watch
-            wakeWatchScreenBestEffort(conn)
 
             val output = runWithTimeout(INSTALL_FINISH_TIMEOUT_MS, "Timed out waiting for watch installer") {
-                readAllFromStream(stream)
+                readInstallStreamOutput(stream)
             }
             return AdbParsers.parseInstallOutput(output)
         } finally {
@@ -516,12 +527,51 @@ class WatchAdbClient(context: Context) {
     private fun readAllFromStream(stream: AdbStream): String {
         val baos = ByteArrayOutputStream()
         val buf = ByteArray(4096)
-        stream.openInputStream().use { input ->
-            while (true) {
-                val read = input.read(buf)
-                if (read == -1) break
-                if (read > 0) baos.write(buf, 0, read)
+        try {
+            stream.openInputStream().use { input ->
+                while (true) {
+                    val read = input.read(buf)
+                    if (read == -1) break
+                    if (read > 0) baos.write(buf, 0, read)
+                }
             }
+        } catch (e: IOException) {
+            // libadb-android's AdbStream throws "Stream closed." if the peer/socket closes right
+            // after sending the final WRTE payload. Preserve already-received output instead of
+            // discarding a completed response like "Success\n".
+            if (baos.size() == 0) throw e
+        }
+        return baos.toString(StandardCharsets.UTF_8.name()).trim()
+    }
+
+    /**
+     * Reads `cmd package install` output and returns immediately once a terminal `Success` or
+     * `Failure [...]` line is received, avoiding false failures if the watch closes the socket
+     * right after committing the package.
+     */
+    private fun readInstallStreamOutput(stream: AdbStream): String {
+        val baos = ByteArrayOutputStream()
+        val buf = ByteArray(4096)
+        try {
+            stream.openInputStream().use { input ->
+                while (true) {
+                    val read = input.read(buf)
+                    if (read == -1) break
+                    if (read > 0) {
+                        baos.write(buf, 0, read)
+                        val current = baos.toString(StandardCharsets.UTF_8.name())
+                        val normalized = current.replace("\r\n", "\n").replace("\r", "\n")
+                        val hasTerminalLine = normalized.lines().any { line ->
+                            val t = line.trim()
+                            t.equals("Success", ignoreCase = true) ||
+                                t.startsWith("Failure [", ignoreCase = true)
+                        }
+                        if (hasTerminalLine) break
+                    }
+                }
+            }
+        } catch (e: IOException) {
+            if (baos.size() == 0) throw e
         }
         return baos.toString(StandardCharsets.UTF_8.name()).trim()
     }

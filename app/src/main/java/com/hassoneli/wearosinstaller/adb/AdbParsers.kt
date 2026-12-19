@@ -71,9 +71,9 @@ object AdbParsers {
         raw.filter { it.isDigit() }.take(6)
 
     fun parseInstallOutput(rawOutput: String): InstallResult {
-        val trimmed = rawOutput.trim()
+        val trimmed = rawOutput.replace("\r\n", "\n").replace("\r", "\n").trim()
         val lines = trimmed.lines().map { it.trim() }.filter { it.isNotEmpty() }
-        if (lines.any { it.equals("Success", ignoreCase = true) }) {
+        if (lines.any { it.equals("Success", ignoreCase = true) || it.startsWith("Success ", ignoreCase = true) }) {
             return InstallResult.Success
         }
 
@@ -134,6 +134,18 @@ object AdbParsers {
                 },
             )
         }
+    }
+
+    fun parseInstalledVersionCode(output: String, packageName: String): Long? {
+        val escapedPkg = Regex.escape(packageName)
+        // Matches `pm list packages --show-versioncode <pkg>`:
+        //   package:com.netcompss.walight versionCode:108
+        val listMatch = Regex("package:$escapedPkg\\s+versionCode:(\\d+)").find(output)
+        if (listMatch != null) {
+            return listMatch.groupValues[1].toLongOrNull()
+        }
+        // Fallback for `dumpsys package <pkg>` output: versionCode=108 minSdk=...
+        return Regex("versionCode=(\\d+)").find(output)?.groupValues?.getOrNull(1)?.toLongOrNull()
     }
 
     fun formatHumanError(error: Throwable, isPairing: Boolean = false): FriendlyAdbError {
